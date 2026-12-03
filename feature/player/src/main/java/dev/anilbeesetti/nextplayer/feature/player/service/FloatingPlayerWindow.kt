@@ -12,6 +12,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -24,7 +25,9 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
@@ -58,7 +61,6 @@ private const val TOP_BUTTON_SIZE_DP = 36
 private const val TOP_BUTTON_PADDING_DP = 11
 private const val TOP_BUTTON_MARGIN_DP = 4
 private const val CENTER_BUTTON_SIZE_DP = 128
-private const val CENTER_BUTTON_PADDING_DP = 32
 /**
  * 居中播放/暂停图标的实际绘制尺寸。
  *
@@ -68,13 +70,18 @@ private const val CENTER_BUTTON_PADDING_DP = 32
  */
 private const val CENTER_ICON_SIZE_DP = 48
 /**
- * 【减 n 秒】【加 n 秒】两个按钮的尺寸。
- *
- * 触摸区 48dp（Material 最小触摸目标），图标保持 24dp 固有尺寸 —— 需求要求它们
- * **不像居中按钮那样放大**，所以 padding 按 (48 - 24) / 2 = 12dp 给，图标原样居中。
+ * 中间一排还有【上一个／减 n 秒／播放暂停／加 n 秒／下一个】五个按钮，窄窗口（竖屏视频，
+ * 宽约 245dp）放不下 4×48dp + 128dp，所以两侧按钮的宽度按窗口宽度算：
+ * 宽窗口用 48dp，窄窗口压缩到 [MIN, MAX] 区间，居中按钮同时按 [CENTER_WIDTH_RATIO]
+ * 收窄但图标仍按 48dp 画。
  */
-private const val SEEK_BUTTON_SIZE_DP = 48
-private const val SEEK_BUTTON_PADDING_DP = 12
+private const val SIDE_BUTTON_MAX_SIZE_DP = 48
+private const val SIDE_BUTTON_MIN_SIZE_DP = 28
+private const val SIDE_ICON_SIZE_DP = 24
+private const val CENTER_BUTTON_MIN_SIZE_DP = 72
+private const val CENTER_WIDTH_RATIO = 0.42f
+/** 顶部标题的文字大小；标题和左右两角的按钮同处一行。 */
+private const val TITLE_TEXT_SIZE_SP = 12f
 private const val PROGRESS_BAR_HEIGHT_DP = 3f
 private const val PROGRESS_TOUCH_HEIGHT_DP = 18
 private const val PROGRESS_HORIZONTAL_MARGIN_DP = 8
@@ -167,7 +174,12 @@ internal class FloatingPlayerWindow(
     private var playPauseButton: ImageButton? = null
     private var progressView: SeekProgressView? = null
     private var cropButton: ImageButton? = null
+    private var repeatButton: ImageButton? = null
+    private var titleView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+
+    /** The window width the controls were sized for, so they can be rebuilt when it changes. */
+    private var controlsWindowWidthPx = 0
 
     /** False when the video plays at its own ratio, true when it is cropped to 16:9. */
     private var isCropped: Boolean = false
@@ -218,6 +230,14 @@ internal class FloatingPlayerWindow(
             subtitleView?.setCues(cueGroup.cues)
         }
 
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            updateTitle()
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            updateRepeatButton()
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             updatePlayPauseIcon(isPlaying = isPlaying)
             updateProgress()
@@ -249,7 +269,7 @@ internal class FloatingPlayerWindow(
             videoWidth = player.videoSize.width,
             videoHeight = player.videoSize.height,
         )
-        val root = buildRootView()
+        val root = buildRootView(windowWidthPx = params.width)
         if (runCatching { windowManager.addView(root, params) }.isFailure) return
 
         rootView = root
@@ -258,6 +278,8 @@ internal class FloatingPlayerWindow(
         player.addListener(playerListener)
         updatePlayPauseIcon(isPlaying = player.isPlaying)
         updateCropButton()
+        updateRepeatButton()
+        updateTitle()
         updateProgress()
         applyKeepScreenOn(keepScreenOn = player.isPlaying)
         applyVideoScalingMode()
@@ -291,6 +313,9 @@ internal class FloatingPlayerWindow(
         playPauseButton = null
         progressView = null
         cropButton = null
+        repeatButton = null
+        titleView = null
+        controlsWindowWidthPx = 0
         layoutParams = null
     }
 
@@ -301,7 +326,7 @@ internal class FloatingPlayerWindow(
         runCatching { player.setVideoSurfaceView(view) }
     }
 
-    private fun buildRootView(): FrameLayout {
+    private fun buildRootView(windowWidthPx: Int): FrameLayout {
         val root = FrameLayout(context).apply {
             setBackgroundColor(Color.BLACK)
             isClickable = true
@@ -358,7 +383,7 @@ internal class FloatingPlayerWindow(
             },
         )
 
-        val controls = buildControlsView()
+        val controls = buildControlsView(windowWidthPx = windowWidthPx)
         root.addView(
             controls,
             FrameLayout.LayoutParams(
@@ -487,14 +512,19 @@ internal class FloatingPlayerWindow(
     }
 
     /**
-     * Builds an empty full size container that hosts the buttons and the seek bar, so the icons sit
-     * straight on the video without a scrim behind them. Everything lives in the same container on
-     * purpose: the bar and the buttons appear and disappear as one set. The container itself is not
-     * clickable, which lets a touch that misses a control fall through to the window and start a
-     * drag.
+     * Builds an empty full size container that hosts the buttons, the title and the seek bar, so the
+     * icons sit straight on the video without a scrim behind them. Everything lives in the same
+     * container on purpose: the bar, the title and the buttons appear and disappear as one set. The
+     * container itself is not clickable, which lets a touch that misses a control fall through to
+     * the window and start a drag.
+     *
+     * @param windowWidthPx 窗口宽度。中间一排有五颗按钮，竖屏视频的小窗（宽约 245dp）放不下
+     *   4×48dp + 128dp，所以两侧按钮和居中按钮都按这个宽度分配尺寸，见 [controlsMetrics]。
      */
-    private fun buildControlsView(): FrameLayout {
+    private fun buildControlsView(windowWidthPx: Int): FrameLayout {
         val container = FrameLayout(context)
+        val metrics = controlsMetrics(windowWidthPx = windowWidthPx)
+        controlsWindowWidthPx = windowWidthPx
 
         val progress = SeekProgressView().apply {
             setFraction(currentFraction())
@@ -513,31 +543,45 @@ internal class FloatingPlayerWindow(
             },
         )
 
-        val playPause = createButton(
+        val centerIconPx = (CENTER_ICON_SIZE_DP * density).toInt()
+        val sideIconPx = (SIDE_ICON_SIZE_DP * density).toInt()
+
+        val playPause = createIconButton(
             iconRes = coreUiR.drawable.ic_pause,
-            sizeDp = CENTER_BUTTON_SIZE_DP,
-            paddingDp = CENTER_BUTTON_PADDING_DP,
-            // 图标按 48dp 画（原来是固有 24dp，缩在 128dp 的容器里显得很小）。
-            // 容器仍是 128dp，点击区域保持大一圈。
-            iconSizeDp = CENTER_ICON_SIZE_DP,
+            sizePx = metrics.centerPx,
+            iconPx = centerIconPx,
             onClick = { togglePlayback() },
         )
         playPauseButton = playPause
-        // 【减 n 秒】与【加 n 秒】：与应用内快进反馈同源的 ic_fast，后退那个水平镜像成双左箭头。
+        // 【上一个】【下一个】用与应用内完全相同的图标和语义：media3 的 Previous/Next 按钮
+        // 点击时就是调 Player.seekToPrevious() / seekToNext()（javap 反编译确认），这里照抄。
+        val previousButton = createIconButton(
+            iconRes = coreUiR.drawable.ic_skip_prev,
+            sizePx = metrics.sidePx,
+            iconPx = sideIconPx,
+            onClick = { skipToPrevious() },
+        )
+        val nextButton = createIconButton(
+            iconRes = coreUiR.drawable.ic_skip_next,
+            sizePx = metrics.sidePx,
+            iconPx = sideIconPx,
+            onClick = { skipToNext() },
+        )
+        // 【减 n 秒】【加 n 秒】：与应用内快进反馈同源的 ic_fast，后退那个水平镜像成双左箭头。
         // 图标保持 24dp（不放大），跟左上/右上那些小按钮一个视觉层级。
-        val seekBackButton = createButton(
+        val seekBackButton = createIconButton(
             iconRes = coreUiR.drawable.ic_fast,
-            sizeDp = SEEK_BUTTON_SIZE_DP,
-            paddingDp = SEEK_BUTTON_PADDING_DP,
+            sizePx = metrics.sidePx,
+            iconPx = sideIconPx,
             onClick = { seekBy(deltaMs = -seekIncrementMs) },
         ).apply {
             // 镜像只影响绘制，触摸区域和布局都不变。
             scaleX = -1f
         }
-        val seekForwardButton = createButton(
+        val seekForwardButton = createIconButton(
             iconRes = coreUiR.drawable.ic_fast,
-            sizeDp = SEEK_BUTTON_SIZE_DP,
-            paddingDp = SEEK_BUTTON_PADDING_DP,
+            sizePx = metrics.sidePx,
+            iconPx = sideIconPx,
             onClick = { seekBy(deltaMs = seekIncrementMs) },
         )
         val fullScreenButton = createButton(
@@ -558,6 +602,13 @@ internal class FloatingPlayerWindow(
             paddingDp = TOP_BUTTON_PADDING_DP,
             onClick = { toggleCrop() },
         )
+        repeatButton = createButton(
+            // 与应用内循环按钮同图标，初始态也在 build 时就取当前值，避免闪一下。
+            iconRes = repeatIconRes(),
+            sizeDp = TOP_BUTTON_SIZE_DP,
+            paddingDp = TOP_BUTTON_PADDING_DP,
+            onClick = { toggleRepeatMode() },
+        )
         val closeButton = createButton(
             iconRes = coreUiR.drawable.ic_close,
             sizeDp = TOP_BUTTON_SIZE_DP,
@@ -566,18 +617,32 @@ internal class FloatingPlayerWindow(
         )
 
         val margin = (TOP_BUTTON_MARGIN_DP * density).toInt()
-        // 三个按钮共用一条水平居中的行：减 n 秒、播放/暂停、加 n 秒。
-        // 居中按钮容器 128dp 而图标只有 48dp，本身左右各留 40dp 空白，
-        // 所以两侧的 seek 按钮紧贴着也已经有足够的视觉间距。
-        val centerSize = (CENTER_BUTTON_SIZE_DP * density).toInt()
-        val seekSize = (SEEK_BUTTON_SIZE_DP * density).toInt()
+        val topButtonPx = (TOP_BUTTON_SIZE_DP * density).toInt()
+        // 中间一排：上一个 | 减 n 秒 | 播放/暂停 | 加 n 秒 | 下一个
         val centerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        centerRow.addView(seekBackButton, LinearLayout.LayoutParams(seekSize, seekSize))
-        centerRow.addView(playPause, LinearLayout.LayoutParams(centerSize, centerSize))
-        centerRow.addView(seekForwardButton, LinearLayout.LayoutParams(seekSize, seekSize))
+        centerRow.addView(
+            previousButton,
+            LinearLayout.LayoutParams(metrics.sidePx, metrics.sidePx),
+        )
+        centerRow.addView(
+            seekBackButton,
+            LinearLayout.LayoutParams(metrics.sidePx, metrics.sidePx),
+        )
+        centerRow.addView(
+            playPause,
+            LinearLayout.LayoutParams(metrics.centerPx, metrics.centerPx),
+        )
+        centerRow.addView(
+            seekForwardButton,
+            LinearLayout.LayoutParams(metrics.sidePx, metrics.sidePx),
+        )
+        centerRow.addView(
+            nextButton,
+            LinearLayout.LayoutParams(metrics.sidePx, metrics.sidePx),
+        )
         container.addView(
             centerRow,
             FrameLayout.LayoutParams(
@@ -586,37 +651,61 @@ internal class FloatingPlayerWindow(
                 Gravity.CENTER,
             ),
         )
+
+        // 标题夹在左上、右上两角按钮之间，和它们同处一行；宽度不够时截断加省略号。
+        // 左上三颗（全屏 / 裁剪 / 循环）、右上只有关闭一颗，两侧留白不同，
+        // 所以不居中到整个窗口，而是居中到被按钮夹出来的这条通道。
+        val titleInsetStart = margin + topButtonPx * 3 + margin
+        val titleInsetEnd = margin + topButtonPx + margin
+        titleView = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = TITLE_TEXT_SIZE_SP
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            // 视频画面可能是亮的，加一层很浅的阴影保证白字能读。
+            setShadowLayer(2f, 0f, 1f, Color.BLACK)
+            text = currentTitle()
+        }
         container.addView(
-            fullScreenButton,
+            titleView,
             FrameLayout.LayoutParams(
-                (TOP_BUTTON_SIZE_DP * density).toInt(),
-                (TOP_BUTTON_SIZE_DP * density).toInt(),
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                topButtonPx,
+                Gravity.TOP,
+            ).apply {
+                marginStart = titleInsetStart
+                marginEnd = titleInsetEnd
+                topMargin = margin
+            },
+        )
+
+        // 左上角三颗按钮（全屏 / 裁剪 / 循环）排成一行。用 LinearLayout 而不是逐个
+        // FrameLayout 定位：裁剪按钮在不适用的视频上会被设成 GONE，行内自动收拢，
+        // 不会在中间留一个 36dp 的空洞。
+        val topLeftRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topLeftRow.addView(fullScreenButton, LinearLayout.LayoutParams(topButtonPx, topButtonPx))
+        // Sits right next to the full screen button, still in the top start corner. It is hidden
+        // unless the video is wider than 16:9, which is the only case where cropping applies.
+        topLeftRow.addView(cropButton, LinearLayout.LayoutParams(topButtonPx, topButtonPx))
+        topLeftRow.addView(repeatButton, LinearLayout.LayoutParams(topButtonPx, topButtonPx))
+        container.addView(
+            topLeftRow,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                topButtonPx,
                 Gravity.TOP or Gravity.START,
             ).apply {
                 marginStart = margin
                 topMargin = margin
             },
         )
-        // Sits right next to the full screen button, still in the top start corner. It is hidden
-        // unless the video is wider than 16:9, which is the only case where cropping applies.
-        container.addView(
-            cropButton,
-            FrameLayout.LayoutParams(
-                (TOP_BUTTON_SIZE_DP * density).toInt(),
-                (TOP_BUTTON_SIZE_DP * density).toInt(),
-                Gravity.TOP or Gravity.START,
-            ).apply {
-                marginStart = margin + (TOP_BUTTON_SIZE_DP * density).toInt()
-                topMargin = margin
-            },
-        )
         container.addView(
             closeButton,
-            FrameLayout.LayoutParams(
-                (TOP_BUTTON_SIZE_DP * density).toInt(),
-                (TOP_BUTTON_SIZE_DP * density).toInt(),
-                Gravity.TOP or Gravity.END,
-            ).apply {
+            FrameLayout.LayoutParams(topButtonPx, topButtonPx, Gravity.TOP or Gravity.END).apply {
                 marginEnd = margin
                 topMargin = margin
             },
@@ -626,35 +715,76 @@ internal class FloatingPlayerWindow(
     }
 
     /**
-     * @param iconSizeDp 指定图标的实际绘制尺寸；不传则沿用图标自身的固有尺寸。
+     * 中间一排五颗按钮的尺寸。
      *
-     * ImageButton 默认的 FIT_CENTER 是按 drawable 的固有尺寸（这些图标都声明成 24dp）
-     * 居中绘制，只在超出边界时缩小、**永远不会放大**。之前把居中按钮容器从 64dp
-     * 改成 128dp 时，只有点击区域翻倍了，图标一个像素都没变（实测仍是 24dp）。
-     *
-     * 这里用「显式尺寸 + FIT_XY + 对称 padding」把图标顶到指定大小，padding 由容器和
-     * 目标尺寸反推，所以图标既不会糊在边上，也不会被拉伸变形（正方形区域画正方形图标）。
-     * 不传这个参数的按钮（左上/右上那些）维持原有行为，不受影响。
+     * 宽窗口（横屏视频，宽度接近屏宽）按设计值：居中 128dp + 两侧各 48dp，多余宽度留白。
+     * 窄窗口（竖屏视频，宽约屏高一半）五颗按钮加起来本来就超过窗宽，于是居中按钮按
+     * [CENTER_WIDTH_RATIO] 收窄（图标仍是 48dp，只是点击区变小），剩下四个均分余量。
+     */
+    private fun controlsMetrics(windowWidthPx: Int): ControlsMetrics {
+        val marginPx = (TOP_BUTTON_MARGIN_DP * 2 * density).toInt()
+        val availablePx = (windowWidthPx - marginPx).coerceAtLeast(1)
+        val maxSidePx = (SIDE_BUTTON_MAX_SIZE_DP * density).toInt()
+        val minSidePx = (SIDE_BUTTON_MIN_SIZE_DP * density).toInt()
+        val maxCenterPx = (CENTER_BUTTON_SIZE_DP * density).toInt()
+        val minCenterPx = (CENTER_BUTTON_MIN_SIZE_DP * density).toInt()
+
+        val roomAfterSides = availablePx - maxSidePx * 4
+        if (roomAfterSides >= minCenterPx) {
+            // 宽窗口：居中取 128dp 与剩余宽度的小者，两侧固定 48dp。
+            return ControlsMetrics(
+                centerPx = roomAfterSides.coerceAtMost(maxCenterPx),
+                sidePx = maxSidePx,
+            )
+        }
+        // 窄窗口：先给居中按钮分 [CENTER_WIDTH_RATIO]，余量四等分给两侧。
+        val centerPx = (availablePx * CENTER_WIDTH_RATIO).toInt()
+            .coerceIn(minCenterPx, maxCenterPx)
+        val sidePx = ((availablePx - centerPx) / 4).coerceIn(minSidePx, maxSidePx)
+        return ControlsMetrics(centerPx = centerPx, sidePx = sidePx)
+    }
+
+    private data class ControlsMetrics(val centerPx: Int, val sidePx: Int)
+
+    /**
+     * 左上/右上两角的小按钮：容器 [sizeDp]，图标按 drawable 的固有尺寸居中（不放大）。
      */
     private fun createButton(
         iconRes: Int,
         sizeDp: Int,
         paddingDp: Int,
-        iconSizeDp: Int? = null,
         onClick: () -> Unit,
     ): ImageButton = ImageButton(context).apply {
         setImageResource(iconRes)
         imageTintList = ColorStateList.valueOf(Color.WHITE)
         background = null
         val size = (sizeDp * density).toInt()
-        val padding = if (iconSizeDp != null) {
-            scaleType = ImageView.ScaleType.FIT_XY
-            // 图标撑满 padding 以内的方形区域，两者之差的一半就是四边留白
-            ((sizeDp - iconSizeDp) / 2f * density).toInt().coerceAtLeast(0)
-        } else {
-            (paddingDp * density).toInt()
-        }
+        val padding = (paddingDp * density).toInt()
         layoutParams = FrameLayout.LayoutParams(size, size)
+        setPadding(padding, padding, padding, padding)
+        setOnClickListener { onClick() }
+    }
+
+    /**
+     * 中间一排用的按钮：容器和图标尺寸都直接给像素，图标用 FIT_XY 撑到指定大小。
+     *
+     * ImageButton 默认的 FIT_CENTER 是按 drawable 的固有尺寸（这些图标都声明成 24dp）居中
+     * 绘制，只在超出边界时缩小、**永远不会放大** —— 1.0.5 把居中按钮容器从 64dp 改到 128dp
+     * 时只有点击区翻倍了，图标一个像素都没变（ffmpeg 实测仍是 24dp）。这里显式给图标尺寸，
+     * padding 由 (容器 - 图标) / 2 反推，图标既居中又不拉伸。
+     */
+    private fun createIconButton(
+        iconRes: Int,
+        sizePx: Int,
+        iconPx: Int,
+        onClick: () -> Unit,
+    ): ImageButton = ImageButton(context).apply {
+        setImageResource(iconRes)
+        imageTintList = ColorStateList.valueOf(Color.WHITE)
+        background = null
+        scaleType = ImageView.ScaleType.FIT_XY
+        val padding = ((sizePx - iconPx) / 2).coerceAtLeast(0)
+        layoutParams = FrameLayout.LayoutParams(sizePx, sizePx)
         setPadding(padding, padding, padding, padding)
         setOnClickListener { onClick() }
     }
@@ -679,11 +809,63 @@ internal class FloatingPlayerWindow(
         if (duration > 0 && target > duration) target = duration
         player.seekTo(target)
         updateProgress()
+        keepControlsVisible()
+    }
+
+    /**
+     * Same semantics as the full screen player: media3 的 Previous/Next 按钮就是调这两个方法，
+     * 前者在开头附近会回到上一项、否则回到本项开头，后者切到下一项。
+     */
+    private fun skipToPrevious() {
+        runCatching { player.seekToPrevious() }
+        updateProgress()
+        keepControlsVisible()
+    }
+
+    private fun skipToNext() {
+        runCatching { player.seekToNext() }
+        updateProgress()
+        keepControlsVisible()
+    }
+
+    /**
+     * 循环模式按 OFF → ALL → ONE 轮转，与应用内 RepeatButton 的顺序一致
+     * （media3 的 toggleModeSequence = [REPEAT_MODE_OFF, REPEAT_MODE_ALL, REPEAT_MODE_ONE]）。
+     */
+    private fun toggleRepeatMode() {
+        player.repeatMode = when (player.repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+        updateRepeatButton()
+        keepControlsVisible()
+    }
+
+    private fun updateRepeatButton() {
+        repeatButton?.setImageResource(repeatIconRes())
+    }
+
+    private fun repeatIconRes(): Int = when (player.repeatMode) {
+        Player.REPEAT_MODE_OFF -> coreUiR.drawable.ic_loop_off
+        Player.REPEAT_MODE_ONE -> coreUiR.drawable.ic_loop_one
+        else -> coreUiR.drawable.ic_loop_all
+    }
+
+    /** Keeps the controls on screen for another auto hide delay after a tap on one of them. */
+    private fun keepControlsVisible() {
         showControls()
         handler.removeCallbacks(hideControlsRunnable)
         if (player.isPlaying) {
             handler.postDelayed(hideControlsRunnable, CONTROLS_AUTO_HIDE_DELAY_MS)
         }
+    }
+
+    /** 标题取当前 MediaItem 的标题，和应用内播放器显示的是同一个字段。 */
+    private fun currentTitle(): String = player.mediaMetadata.title?.toString().orEmpty()
+
+    private fun updateTitle() {
+        titleView?.text = currentTitle()
     }
 
     /**
@@ -700,9 +882,7 @@ internal class FloatingPlayerWindow(
             videoWidth = player.videoSize.width,
             videoHeight = player.videoSize.height,
         )
-        showControls()
-        handler.removeCallbacks(hideControlsRunnable)
-        handler.postDelayed(hideControlsRunnable, CONTROLS_AUTO_HIDE_DELAY_MS)
+        keepControlsVisible()
     }
 
     /**
@@ -738,18 +918,34 @@ internal class FloatingPlayerWindow(
      */
     private fun updateCropButton() {
         val button = cropButton ?: return
-        if (!supportsCrop(aspect = aspectRatio())) {
-            button.visibility = View.GONE
-            return
+        val showCrop = supportsCrop(aspect = aspectRatio())
+        button.visibility = if (showCrop) View.VISIBLE else View.GONE
+        if (showCrop) {
+            button.setImageResource(
+                if (isCropped) {
+                    coreUiR.drawable.ic_width_wide
+                } else {
+                    coreUiR.drawable.ic_fit_screen
+                },
+            )
         }
-        button.visibility = View.VISIBLE
-        button.setImageResource(
-            if (isCropped) {
-                coreUiR.drawable.ic_width_wide
-            } else {
-                coreUiR.drawable.ic_fit_screen
-            },
-        )
+        updateTitleStartInset(cropVisible = showCrop)
+    }
+
+    /**
+     * 标题的左留白要跟左上角实际显示的按钮数一致。
+     *
+     * 裁剪按钮在不支持的视频上是 GONE，左上角那一行自动收拢成两颗；标题如果仍按三颗
+     * 留白，文字就会整体偏右一格。
+     */
+    private fun updateTitleStartInset(cropVisible: Boolean) {
+        val title = titleView ?: return
+        val params = title.layoutParams as? FrameLayout.LayoutParams ?: return
+        val buttonCount = if (cropVisible) 3 else 2
+        val inset = ((TOP_BUTTON_MARGIN_DP * 2 + TOP_BUTTON_SIZE_DP * buttonCount) * density).toInt()
+        if (params.marginStart == inset) return
+        params.marginStart = inset
+        title.layoutParams = params
     }
 
     private fun updatePlayPauseIcon(isPlaying: Boolean) {
@@ -795,6 +991,38 @@ internal class FloatingPlayerWindow(
         // The video fills the window, which already carries the new aspect ratio.
         layoutParams = params
         runCatching { windowManager.updateViewLayout(root, params) }
+        // 中间一排的按钮尺寸是按窗口宽度算的，换视频/切裁剪改变宽度后要跟着重算。
+        rebuildControlsIfNeeded(windowWidthPx = params.width)
+    }
+
+    /**
+     * 中间一排五颗按钮的尺寸来自 [controlsMetrics]，是窗口宽度的函数。窗口宽度变了（换视频、
+     * 切换裁剪）就按新宽度重建控件层，否则窄窗口里这一排会挤出画面、两侧按钮被裁掉。
+     * 宽度没变就什么都不做，避免每次都重建。
+     */
+    private fun rebuildControlsIfNeeded(windowWidthPx: Int) {
+        val root = rootView ?: return
+        if (windowWidthPx == controlsWindowWidthPx) return
+        val previous = controlsView ?: return
+        val wasVisible = previous.visibility
+        root.removeView(previous)
+        val controls = buildControlsView(windowWidthPx = windowWidthPx)
+        controls.visibility = wasVisible
+        // 子 View 顺序是：视频、字幕、控件、边框 —— 控件插回第三个位置，保持在边框下面。
+        root.addView(
+            controls,
+            2,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        controlsView = controls
+        updatePlayPauseIcon(isPlaying = player.isPlaying)
+        updateCropButton()
+        updateRepeatButton()
+        updateTitle()
+        updateProgress()
     }
 
     /**

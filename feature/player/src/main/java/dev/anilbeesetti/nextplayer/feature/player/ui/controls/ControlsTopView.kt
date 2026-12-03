@@ -1,12 +1,15 @@
 package dev.anilbeesetti.nextplayer.feature.player.ui.controls
 
+import android.content.res.Configuration
 import androidx.annotation.OptIn
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
@@ -22,6 +25,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -57,7 +61,11 @@ fun ControlsTopView(
     val decoderDescription = stringResource(R.string.select_decoders)
     // Add top spacing only when the system bars don't already provide it (e.g. on TV / landscape).
     val extraTopPadding = if (systemBarsPadding.calculateTopPadding() == 0.dp) 16.dp else 0.dp
-    Row(
+    // In portrait the row is too narrow to hold the title and every action at once, so the back
+    // button and the title take the first line and the actions move to a second one.
+    val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
+
+    Column(
         modifier = modifier
             .padding(systemBarsPadding.copy(bottom = 0.dp))
             .padding(horizontal = 16.dp)
@@ -65,58 +73,104 @@ fun ControlsTopView(
             .padding(top = extraTopPadding)
             .focusProperties { onEnter = { firstControlFocusRequester.requestFocus() } }
             .focusGroup(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        PlayerButton(onClick = onBackClick) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            PlayerButton(onClick = onBackClick) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_arrow_left),
+                    contentDescription = null,
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(lineBreak = LineBreak.Heading),
+                color = Color.White,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(weight = 1f),
+            )
+
+            if (!isPortrait) {
+                ActionsRow(
+                    videoDecoderMode = videoDecoderMode,
+                    decoderDescription = decoderDescription,
+                    firstControlFocusRequester = firstControlFocusRequester,
+                    onDecoderClick = onDecoderClick,
+                    onPlaylistClick = onPlaylistClick,
+                    onAudioClick = onAudioClick,
+                    onSubtitleClick = onSubtitleClick,
+                )
+            }
+        }
+
+        if (isPortrait) {
+            ActionsRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                horizontalArrangement = Arrangement.End,
+                videoDecoderMode = videoDecoderMode,
+                decoderDescription = decoderDescription,
+                firstControlFocusRequester = firstControlFocusRequester,
+                onDecoderClick = onDecoderClick,
+                onPlaylistClick = onPlaylistClick,
+                onAudioClick = onAudioClick,
+                onSubtitleClick = onSubtitleClick,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActionsRow(
+    modifier: Modifier = Modifier,
+    horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(8.dp),
+    videoDecoderMode: DecoderMode?,
+    decoderDescription: String,
+    firstControlFocusRequester: FocusRequester,
+    onDecoderClick: () -> Unit,
+    onPlaylistClick: () -> Unit,
+    onAudioClick: () -> Unit,
+    onSubtitleClick: () -> Unit,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = horizontalArrangement,
+    ) {
+        PlayerButton(
+            modifier = Modifier
+                .semantics { contentDescription = decoderDescription }
+                .focusRequester(focusRequester = firstControlFocusRequester),
+            onClick = onDecoderClick,
+        ) {
+            Text(
+                text = stringResource((videoDecoderMode ?: DecoderMode.HARDWARE).labelRes),
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+            )
+        }
+        PlayerButton(onClick = onPlaylistClick) {
             Icon(
-                painter = painterResource(R.drawable.ic_arrow_left),
+                painter = painterResource(R.drawable.ic_playlist),
                 contentDescription = null,
             )
         }
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium.copy(lineBreak = LineBreak.Heading),
-            color = Color.White,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(weight = 1f),
-        )
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            PlayerButton(
-                modifier = Modifier
-                    .semantics { contentDescription = decoderDescription }
-                    .focusRequester(focusRequester = firstControlFocusRequester),
-                onClick = onDecoderClick,
-            ) {
-                Text(
-                    text = stringResource((videoDecoderMode ?: DecoderMode.HARDWARE).labelRes),
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                )
-            }
-            PlayerButton(onClick = onPlaylistClick) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_playlist),
-                    contentDescription = null,
-                )
-            }
-            PlayerButton(onClick = onAudioClick) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_audio_track),
-                    contentDescription = null,
-                )
-            }
-            PlayerButton(onClick = onSubtitleClick) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_subtitle_track),
-                    contentDescription = null,
-                )
-            }
+        PlayerButton(onClick = onAudioClick) {
+            Icon(
+                painter = painterResource(R.drawable.ic_audio_track),
+                contentDescription = null,
+            )
+        }
+        PlayerButton(onClick = onSubtitleClick) {
+            Icon(
+                painter = painterResource(R.drawable.ic_subtitle_track),
+                contentDescription = null,
+            )
         }
     }
 }
