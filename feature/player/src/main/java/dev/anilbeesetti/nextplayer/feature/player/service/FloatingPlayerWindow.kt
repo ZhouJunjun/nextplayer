@@ -104,7 +104,7 @@ private const val PROGRESS_HORIZONTAL_MARGIN_DP = 8
  * 所以这个值就是肉眼看到的「进度条到窗口底边」的间距，压到 1dp 让它下沉到底。
  * 触摸带仍靠 [PROGRESS_TOUCH_HEIGHT_DP] 撑开 18dp，手指不会因为条变低而不好按。
  */
-private const val PROGRESS_BOTTOM_MARGIN_DP = 1
+private const val PROGRESS_BOTTOM_MARGIN_DP = 4
 private const val TRACK_COLOR = 0x66FFFFFF
 private val SURFACE_ATTACH_RETRY_DELAYS_MS = longArrayOf(120, 360, 900)
 private const val DEFAULT_ASPECT_RATIO = 16f / 9f
