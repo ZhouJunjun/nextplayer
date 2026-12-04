@@ -32,6 +32,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
@@ -59,7 +60,14 @@ private const val WINDOW_BORDER_WIDTH_PX = 1
 private val WINDOW_BORDER_COLOR = 0xFF9E9E9E.toInt()
 private const val TOP_BUTTON_SIZE_DP = 36
 private const val TOP_BUTTON_PADDING_DP = 11
-private const val TOP_BUTTON_MARGIN_DP = 4
+/**
+ * 顶部那排（全屏/裁剪/循环/标题/关闭）离窗口上边缘的距离。
+ *
+ * 横屏视频的小窗很矮（1080 宽的 16:9 窗口只有 215dp 高），居中那排 128dp 一放，
+ * 顶部按钮与它只剩几 dp 间隙，看着像挤在中心。这里压到 1dp 让整排贴住上边缘；
+ * 再往上就会超出窗口被裁掉，所以这已经是纯靠边距能做到的极限。
+ */
+private const val TOP_BUTTON_MARGIN_DP = 1
 private const val CENTER_BUTTON_SIZE_DP = 128
 /**
  * 居中播放/暂停图标的实际绘制尺寸。
@@ -78,6 +86,12 @@ private const val CENTER_ICON_SIZE_DP = 48
 private const val SIDE_BUTTON_MAX_SIZE_DP = 48
 private const val SIDE_BUTTON_MIN_SIZE_DP = 28
 private const val SIDE_ICON_SIZE_DP = 24
+/**
+ * 按钮不可用时的透明度，和应用内（Material IconButton 的 disabled 态）大致一致。
+ * 【上一个】【下一个】【播放/暂停】【循环】都跟随各自的命令可用性，避免按下去没反应
+ * 却看不出原因。
+ */
+private const val CONTROL_DISABLED_ALPHA = 0.38f
 private const val CENTER_BUTTON_MIN_SIZE_DP = 72
 private const val CENTER_WIDTH_RATIO = 0.42f
 /** 顶部标题的文字大小；标题和左右两角的按钮同处一行。 */
@@ -85,7 +99,12 @@ private const val TITLE_TEXT_SIZE_SP = 12f
 private const val PROGRESS_BAR_HEIGHT_DP = 3f
 private const val PROGRESS_TOUCH_HEIGHT_DP = 18
 private const val PROGRESS_HORIZONTAL_MARGIN_DP = 8
-private const val PROGRESS_BOTTOM_MARGIN_DP = 4
+/**
+ * 进度条离窗口下边缘的距离。条本身贴在触摸带的下沿（见 [SeekProgressView.onDraw]），
+ * 所以这个值就是肉眼看到的「进度条到窗口底边」的间距，压到 1dp 让它下沉到底。
+ * 触摸带仍靠 [PROGRESS_TOUCH_HEIGHT_DP] 撑开 18dp，手指不会因为条变低而不好按。
+ */
+private const val PROGRESS_BOTTOM_MARGIN_DP = 1
 private const val TRACK_COLOR = 0x66FFFFFF
 private val SURFACE_ATTACH_RETRY_DELAYS_MS = longArrayOf(120, 360, 900)
 private const val DEFAULT_ASPECT_RATIO = 16f / 9f
@@ -172,6 +191,8 @@ internal class FloatingPlayerWindow(
     private var subtitleView: SubtitleView? = null
     private var controlsView: View? = null
     private var playPauseButton: ImageButton? = null
+    private var previousButton: ImageButton? = null
+    private var nextButton: ImageButton? = null
     private var progressView: SeekProgressView? = null
     private var cropButton: ImageButton? = null
     private var repeatButton: ImageButton? = null
@@ -232,14 +253,22 @@ internal class FloatingPlayerWindow(
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             updateTitle()
+            updateSkipButtons()
         }
 
         override fun onRepeatModeChanged(repeatMode: Int) {
             updateRepeatButton()
+            // 循环模式会影响命令的可用性（有下一项/没有下一项），跟着刷新按钮状态。
+            updateSkipButtons()
+        }
+
+        override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
+            updateSkipButtons()
+            updateRepeatButton()
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            updatePlayPauseIcon(isPlaying = isPlaying)
+            updatePlayPauseButton()
             updateProgress()
             // The screen is only held awake while something is actually playing.
             applyKeepScreenOn(keepScreenOn = isPlaying)
@@ -252,8 +281,22 @@ internal class FloatingPlayerWindow(
             }
         }
 
+        // 图标的判定看 playWhenReady，不看 isPlaying：从暂停点播放到真正出声之前（缓冲阶段）
+        // isPlaying 一直是 false，只有 playWhenReady 变了。不在这里刷新的话，
+        // 点了播放以后图标会一直停在“播放”上，直到缓冲结束。
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            updatePlayPauseButton()
+        }
+
+        // 音频焦点被别的应用抢走时 playbackSuppressionReason 变化、isPlaying 也可能不变。
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            updatePlayPauseButton()
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED) hide() else updateProgress()
+            // IDLE / ENDED / BUFFERING 都会改变 shouldShowPlayButton 的结论。
+            updatePlayPauseButton()
         }
     }
 
@@ -276,9 +319,10 @@ internal class FloatingPlayerWindow(
         layoutParams = params
         isShowing = true
         player.addListener(playerListener)
-        updatePlayPauseIcon(isPlaying = player.isPlaying)
+        updatePlayPauseButton()
         updateCropButton()
         updateRepeatButton()
+        updateSkipButtons()
         updateTitle()
         updateProgress()
         applyKeepScreenOn(keepScreenOn = player.isPlaying)
@@ -311,6 +355,8 @@ internal class FloatingPlayerWindow(
         subtitleView = null
         controlsView = null
         playPauseButton = null
+        previousButton = null
+        nextButton = null
         progressView = null
         cropButton = null
         repeatButton = null
@@ -554,19 +600,22 @@ internal class FloatingPlayerWindow(
         )
         playPauseButton = playPause
         // 【上一个】【下一个】用与应用内完全相同的图标和语义：media3 的 Previous/Next 按钮
-        // 点击时就是调 Player.seekToPrevious() / seekToNext()（javap 反编译确认），这里照抄。
-        val previousButton = createIconButton(
+        // 点击时先判断 COMMAND_SEEK_TO_* 是否可用，可用才调 seekToPrevious()/seekToNext()
+        // （javap 反编译 NextButtonState/PreviousButtonState 确认），这里照抄同一套判定。
+        val previous = createIconButton(
             iconRes = coreUiR.drawable.ic_skip_prev,
             sizePx = metrics.sidePx,
             iconPx = sideIconPx,
             onClick = { skipToPrevious() },
         )
-        val nextButton = createIconButton(
+        previousButton = previous
+        val next = createIconButton(
             iconRes = coreUiR.drawable.ic_skip_next,
             sizePx = metrics.sidePx,
             iconPx = sideIconPx,
             onClick = { skipToNext() },
         )
+        nextButton = next
         // 【减 n 秒】【加 n 秒】：与应用内快进反馈同源的 ic_fast，后退那个水平镜像成双左箭头。
         // 图标保持 24dp（不放大），跟左上/右上那些小按钮一个视觉层级。
         val seekBackButton = createIconButton(
@@ -624,7 +673,7 @@ internal class FloatingPlayerWindow(
             gravity = Gravity.CENTER_VERTICAL
         }
         centerRow.addView(
-            previousButton,
+            previous,
             LinearLayout.LayoutParams(metrics.sidePx, metrics.sidePx),
         )
         centerRow.addView(
@@ -640,7 +689,7 @@ internal class FloatingPlayerWindow(
             LinearLayout.LayoutParams(metrics.sidePx, metrics.sidePx),
         )
         centerRow.addView(
-            nextButton,
+            next,
             LinearLayout.LayoutParams(metrics.sidePx, metrics.sidePx),
         )
         container.addView(
@@ -789,9 +838,17 @@ internal class FloatingPlayerWindow(
         setOnClickListener { onClick() }
     }
 
+    /**
+     * 播放/暂停走 media3 自己的 [Util.handlePlayPauseButtonAction]，应用内的
+     * PlayPauseButton 点击时调的就是它（javap 反编译 PlayPauseButtonState.onClick 确认）。
+     *
+     * 之前这里写的是 `if (player.isPlaying) pause() else play()`，在缓冲（STATE_BUFFERING）
+     * 或音频焦点被压制时 isPlaying 为 false 但 playWhenReady 已是 true，会调成 play() ——
+     * 点了没反应。改用同一个方法后，判定条件（playWhenReady / playbackState /
+     * playbackSuppressionReason）和应用内完全一致。
+     */
     private fun togglePlayback() {
-        // The player listener refreshes the icon and the controls visibility once the state settles.
-        if (player.isPlaying) player.pause() else player.play()
+        Util.handlePlayPauseButtonAction(player)
         updateProgress()
     }
 
@@ -815,17 +872,41 @@ internal class FloatingPlayerWindow(
     /**
      * Same semantics as the full screen player: media3 的 Previous/Next 按钮就是调这两个方法，
      * 前者在开头附近会回到上一项、否则回到本项开头，后者切到下一项。
+     *
+     * 和应用内同一个判定（media3 的 PreviousButtonState / NextButtonState）：命令不可用时
+     * 什么都不做、按钮同时变灰。
+     *
+     * 注意 media3 的语义里 REPEAT_MODE_ONE 并不会让 Next/Previous 变成"循环当前项"——
+     * 官方注释写明"Previous/Next 行为与 REPEAT_MODE_OFF 相同"（BasePlayer 里
+     * getRepeatModeForNavigation() 把 ONE 归一成 OFF 再算 hasNextMediaItem）。所以
+     * 单曲循环下能否跳到下一项，只取决于队列里还有没有下一项，两处完全一样。
      */
     private fun skipToPrevious() {
+        if (!player.isCommandAvailable(Player.COMMAND_SEEK_TO_PREVIOUS)) return
         runCatching { player.seekToPrevious() }
         updateProgress()
         keepControlsVisible()
     }
 
     private fun skipToNext() {
+        if (!player.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT)) return
         runCatching { player.seekToNext() }
         updateProgress()
         keepControlsVisible()
+    }
+
+    /** 没有上一项/下一项时把对应按钮置灰，和应用内的 disabled 态一致。 */
+    private fun updateSkipButtons() {
+        val canSkipPrevious = player.isCommandAvailable(Player.COMMAND_SEEK_TO_PREVIOUS)
+        val canSkipNext = player.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT)
+        previousButton?.apply {
+            isEnabled = canSkipPrevious
+            alpha = if (canSkipPrevious) 1f else CONTROL_DISABLED_ALPHA
+        }
+        nextButton?.apply {
+            isEnabled = canSkipNext
+            alpha = if (canSkipNext) 1f else CONTROL_DISABLED_ALPHA
+        }
     }
 
     /**
@@ -833,6 +914,9 @@ internal class FloatingPlayerWindow(
      * （media3 的 toggleModeSequence = [REPEAT_MODE_OFF, REPEAT_MODE_ALL, REPEAT_MODE_ONE]）。
      */
     private fun toggleRepeatMode() {
+        // 和应用内 LoopButton 一样，命令不可用时不做任何事（RepeatButtonState 的 isEnabled
+        // 就是 isCommandAvailable(COMMAND_SET_REPEAT_MODE)）。
+        if (!player.isCommandAvailable(Player.COMMAND_SET_REPEAT_MODE)) return
         player.repeatMode = when (player.repeatMode) {
             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
@@ -843,7 +927,11 @@ internal class FloatingPlayerWindow(
     }
 
     private fun updateRepeatButton() {
-        repeatButton?.setImageResource(repeatIconRes())
+        val button = repeatButton ?: return
+        val enabled = player.isCommandAvailable(Player.COMMAND_SET_REPEAT_MODE)
+        button.setImageResource(repeatIconRes())
+        button.isEnabled = enabled
+        button.alpha = if (enabled) 1f else CONTROL_DISABLED_ALPHA
     }
 
     private fun repeatIconRes(): Int = when (player.repeatMode) {
@@ -948,10 +1036,20 @@ internal class FloatingPlayerWindow(
         title.layoutParams = params
     }
 
-    private fun updatePlayPauseIcon(isPlaying: Boolean) {
-        playPauseButton?.setImageResource(
-            if (isPlaying) coreUiR.drawable.ic_pause else coreUiR.drawable.ic_play,
-        )
+    /**
+     * 图标取 [Util.shouldShowPlayButton] 的结论，和应用内 PlayPauseButtonState.showPlay 同一个
+     * 判定：它看的是 playWhenReady + playbackState + 压制原因，而不是 isPlaying。
+     * 缓冲时 isPlaying 为 false 但播放意愿仍在，此时应该显示暂停图标，不能用 isPlaying 反推。
+     *
+     * 可用性同理走 [Util.shouldEnablePlayPauseButton]，和应用内 `enabled = state.isEnabled` 一致。
+     */
+    private fun updatePlayPauseButton() {
+        val button = playPauseButton ?: return
+        val showPlay = Util.shouldShowPlayButton(player)
+        val enabled = Util.shouldEnablePlayPauseButton(player)
+        button.setImageResource(if (showPlay) coreUiR.drawable.ic_play else coreUiR.drawable.ic_pause)
+        button.isEnabled = enabled
+        button.alpha = if (enabled) 1f else CONTROL_DISABLED_ALPHA
     }
 
     private fun currentFraction(): Float {
@@ -1018,9 +1116,10 @@ internal class FloatingPlayerWindow(
             ),
         )
         controlsView = controls
-        updatePlayPauseIcon(isPlaying = player.isPlaying)
+        updatePlayPauseButton()
         updateCropButton()
         updateRepeatButton()
+        updateSkipButtons()
         updateTitle()
         updateProgress()
     }
@@ -1193,7 +1292,9 @@ internal class FloatingPlayerWindow(
 
         override fun onDraw(canvas: Canvas) {
             val radius = barHeight / 2f
-            val centerY = height / 2f
+            // 条贴在触摸带的下沿，而不是垂直居中：触摸带（18dp）要留够高度好拖，
+            // 但视觉上条应该压到窗口底边，别浮在离底边十几个 dp 的地方。
+            val centerY = height - radius
             canvas.drawRoundRect(
                 0f,
                 centerY - radius,
