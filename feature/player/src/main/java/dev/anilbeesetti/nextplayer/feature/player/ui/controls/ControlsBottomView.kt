@@ -196,13 +196,7 @@ fun ControlsBottomView(
                 }
             }
         }
-        PlayerSeekbar(
-            position = progressState.currentPositionMs.toFloat(),
-            duration = progressState.durationMs.toFloat(),
-            chapters = chaptersState.chapters,
-            onSeek = { onSeek(it.toLong()) },
-            onSeekFinished = { onSeekEnd() },
-        )
+        // 1.1.4：进度条与功能按钮行上下对调 —— 按钮行在上，进度条落到底部。
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -245,6 +239,13 @@ fun ControlsBottomView(
             LoopButton(player = player)
             ShuffleButton(player = player)
         }
+        PlayerSeekbar(
+            position = progressState.currentPositionMs.toFloat(),
+            duration = progressState.durationMs.toFloat(),
+            chapters = chaptersState.chapters,
+            onSeek = { onSeek(it.toLong()) },
+            onSeekFinished = { onSeekEnd() },
+        )
     }
 }
 
